@@ -4,15 +4,18 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { encodeTelemetryArchive } from "../src/capsule/envelope.js";
+import { scanTelemetryBuffer } from "../src/capsule/streamScanner.js";
 import {
   CartridgeJournalStore,
   JournalIntegrityError,
 } from "../src/cartridge/journalStore.js";
 import { runCli } from "../src/cli/main.js";
 import {
+  buildManyLosslessV1Records,
   buildSyntheticSealedPassRecords,
   runDeterministicFuzzCampaign,
 } from "../src/fuzz/adversarialMutator.js";
+import { deliverSbr2RestorationBundle } from "../src/recovery/archiveDesk.js";
 
 describe("离线卡带持久化仓、崩溃残留清理、凭据原件复验与固定种子对抗回归", () => {
   it("清理崩溃遗留临时文件、重开进程恢复台账，并从磁盘原始字节区间复验放行凭据与拦截篡改", () => {
@@ -56,6 +59,52 @@ describe("离线卡带持久化仓、崩溃残留清理、凭据原件复验与�
       assert.throws(
         () => CartridgeJournalStore.openOrRecover(tmpDir),
         (err: unknown) => err instanceof JournalIntegrityError && err.reasonCode === "BLOB_HASH_MISMATCH",
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("交接资料入仓后可重开并离线还原原卷，同时拦截被篡改的转写流或恢复副件", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "slewbox-handover-store-"));
+    try {
+      const records = buildManyLosslessV1Records(400);
+      const archive = encodeTelemetryArchive(records);
+      const scan = scanTelemetryBuffer(archive, { recover: true });
+      const cut = scan.frames[200]?.startOffset ?? 0;
+      const damagedFrame = Buffer.from(scan.frames[200]?.rawBytes ?? Buffer.alloc(0));
+      damagedFrame[damagedFrame.length - 1] = ((damagedFrame[damagedFrame.length - 1] ?? 0) ^ 0xff) & 0xff;
+      const original = Buffer.concat([archive.subarray(0, cut), damagedFrame, archive.subarray(cut + (scan.frames[200]?.rawBytes.length ?? 0))]);
+
+      const bundle = deliverSbr2RestorationBundle(original, { cartridgeId: "handover-1", releaseId: "rel-1" });
+      const store = CartridgeJournalStore.openOrRecover(tmpDir);
+      store.ingestHandoverBundle({
+        cartridgeId: "handover-1", releaseId: "rel-1",
+        sbr2Stream: bundle.sbr2Stream, sidecarBytes: bundle.sidecarBytes, manifest: bundle.sidecarManifest,
+      });
+      assert.equal(store.getEntries().length, 1);
+      assert.equal(store.getHandoverBundles().length, 1);
+
+      const reopened = CartridgeJournalStore.openOrRecover(tmpDir);
+      assert.equal(reopened.getHandoverBundles().length, 1);
+      const report = reopened.verifyHandoverFromStore("handover-1");
+      assert.equal(report.restored.originalReverifiedConclusion, true);
+      assert.equal(report.restored.originalSha256Claimed, bundle.sidecarManifest.originalSha256);
+      assert.equal(report.restored.restoration.restoredBytes?.equals(original), true);
+
+      // 继续在重开的仓中追加普通卡带，不得破坏交接资料摘要。
+      reopened.ingestCartridge("plain", encodeTelemetryArchive(buildSyntheticSealedPassRecords({ revision: 2, rigId: 5, passId: 1 })));
+      const again = CartridgeJournalStore.openOrRecover(tmpDir);
+      assert.equal(again.verifyHandoverFromStore("handover-1").restored.originalReverifiedConclusion, true);
+
+      // 篡改恢复副件字节后，清单校验失败且拒绝开启。
+      const sidecarPath = path.join(tmpDir, again.getHandoverBundles()[0]?.sidecarRelativePath ?? "");
+      const tampered = Buffer.from(fs.readFileSync(sidecarPath));
+      tampered[tampered.length - 1] = ((tampered[tampered.length - 1] ?? 0) ^ 0x01) & 0xff;
+      fs.writeFileSync(sidecarPath, tampered);
+      assert.throws(
+        () => CartridgeJournalStore.openOrRecover(tmpDir).verifyHandoverFromStore("handover-1"),
+        (err: unknown) => err instanceof JournalIntegrityError && err.reasonCode === "HANDOVER_BLOB_HASH_MISMATCH",
       );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

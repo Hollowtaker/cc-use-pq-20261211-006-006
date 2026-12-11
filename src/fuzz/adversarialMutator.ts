@@ -5,7 +5,7 @@ import { CapsuleTranscoder } from "../capsule/transcoder.js";
 import {
   CodecFaultCode, computeSectorMaskTriple, crc16Modbus, crc32Ieee, FLAG_BITPACK_RICE,
   HEADER_BYTE_LENGTH, MAGIC_SBR2, MAX_UNARY_QUOTIENT, ProtocolRevision, RecordKind,
-  SectorCell, TelemetryRecordInput, TRAILER_BYTE_LENGTH,
+  SectorCell, TelemetryRecordInput, TOTAL_SECTORS, TRAILER_BYTE_LENGTH,
 } from "../types/contracts.js";
 
 export class Mulberry32Rng {
@@ -140,8 +140,77 @@ export function craftOversizedHeaderBomb(): Buffer {
   return hdr;
 }
 
-export function splitIntoChunks(data: Uint8Array, sizes: readonly number[]): Buffer[] {
-  const chunks: Buffer[] = [];
+/**
+ * 构造任意数量的「可无损往返 v1 定长记录」用于容量与还原验收。
+ * 每个趟次由标定帧、排料帧和可闭合封签帧组成，字段均与 v1 百位格网对齐。
+ */
+export function buildManyLosslessV1Records(count: number): TelemetryRecordInput[] {
+  const grid = 100;
+  const records: TelemetryRecordInput[] = [];
+  let seq = 0;
+  let passId = 0;
+  while (records.length < count) {
+    passId += 1;
+    const rigId = 900;
+    const calibrationZeroOffsetKg = ((passId % 9) - 4) * grid;
+    const firstSweepSeq = seq + 2;
+    records.push({
+      revision: 1, rigId, passId, recordSeq: ++seq,
+      payload: {
+        kind: RecordKind.CALIBRATION_ANCHOR, anchorEpoch: 1 + (passId % 60000), scalePermille: 1000,
+        zeroOffsetKg: calibrationZeroOffsetKg, maxSectorLoadKg: 900_000, maxCrestSettleUm: 400_000,
+      },
+    });
+    const sectorCount = 1 + (passId % 4);
+    const baseSector = (passId * 13) % (TOTAL_SECTORS - sectorCount);
+    const cells: SectorCell[] = Array.from({ length: sectorCount }, (_, idx) => ({
+      sectorIndex: baseSector + idx,
+      rawDischargeKg: 10_000 + (((passId * 97 + idx * 640) % 200_000) - ((passId * 97 + idx * 640) % 200_000) % grid),
+      inclinationMdeg: (((passId * 37 + idx * 110) % 30000) - 15000),
+      driveTorqueNm: 500_000 + ((passId * 53 + idx * 700) % 900_000),
+      crestSettleUm: 5_000 + ((passId * 29 + idx * 300) % 120_000),
+    })).map((c) => ({
+      ...c,
+      rawDischargeKg: c.rawDischargeKg - (c.rawDischargeKg % grid),
+      inclinationMdeg: c.inclinationMdeg - (c.inclinationMdeg % grid),
+      driveTorqueNm: c.driveTorqueNm - (c.driveTorqueNm % grid),
+      crestSettleUm: c.crestSettleUm - (c.crestSettleUm % grid),
+    }));
+    records.push({
+      revision: 1, rigId, passId, recordSeq: ++seq,
+      payload: { kind: RecordKind.SLEW_SECTOR_SWEEP, sweepDurationSec: 30 + (passId % 300), cells },
+    });
+    if (passId % 7 === 1) {
+      records.push({
+        revision: 1, rigId, passId, recordSeq: ++seq,
+        payload: {
+          kind: RecordKind.STRIDE_RELOCATION, strideIndex: 1 + (passId % 0xffff), stepDistanceDm: 1 + (passId % 5000),
+          pivotEastDm: ((passId % 1000) - 500) * 10, pivotNorthDm: ((passId % 800) - 400) * 10, headingDeg: passId % 360,
+        },
+      });
+    }
+    const lastSweepSeq = seq - (records[records.length - 1]?.payload.kind === RecordKind.STRIDE_RELOCATION ? 1 : 0);
+    let mass = 0, peak = 0;
+    const sectors = new Set<number>();
+    for (const c of cells) {
+      sectors.add(c.sectorIndex);
+      mass += Math.max(0, c.rawDischargeKg + calibrationZeroOffsetKg);
+      if (c.driveTorqueNm > peak) peak = c.driveTorqueNm;
+    }
+    const mask = computeSectorMaskTriple([...sectors]);
+    records.push({
+      revision: 1, rigId, passId, recordSeq: ++seq,
+      payload: {
+        kind: RecordKind.PASS_SEAL_DIGEST, firstSweepSeq, lastSweepSeq, expectedSweepCount: 1,
+        expectedCalibratedMassKg: mass, expectedPeakTorqueNm: peak,
+        activeSectorMaskLo: mask.lo, activeSectorMaskMid: mask.mid, activeSectorMaskHi: mask.hi,
+      },
+    });
+  }
+  return records.slice(0, count);
+}
+
+export function splitIntoChunks(data: Uint8Array, sizes: readonly number[]): Buffer[] {  const chunks: Buffer[] = [];
   for (let offset = 0, idx = 0; offset < data.length; idx += 1) {
     const step = Math.max(1, sizes[idx % sizes.length] ?? 1);
     chunks.push(Buffer.from(data.subarray(offset, Math.min(data.length, offset + step))));

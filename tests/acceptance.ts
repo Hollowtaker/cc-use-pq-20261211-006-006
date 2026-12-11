@@ -7,6 +7,7 @@ import { scanChunkedBuffers, scanTelemetryBuffer } from "../src/capsule/streamSc
 import { CapsuleTranscoder } from "../src/capsule/transcoder.js";
 import { CartridgeJournalStore } from "../src/cartridge/journalStore.js";
 import {
+  buildManyLosslessV1Records,
   buildSyntheticSealedPassRecords,
   craftDirtyPaddingFrame,
   craftSectorOutOfBoundsFrame,
@@ -14,7 +15,12 @@ import {
   runDeterministicFuzzCampaign,
   splitIntoChunks,
 } from "../src/fuzz/adversarialMutator.js";
+import { verifyHandoverMaterials } from "../src/recovery/archiveDesk.js";
+import {
+  buildRestorationSidecar, restoreOriginalArchive,
+} from "../src/recovery/restorationSidecar.js";
 import { RecordKind } from "../src/types/contracts.js";
+import { runCli } from "../src/cli/main.js";
 
 function runAcceptance(): void {
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "slewbox-acceptance-"));
@@ -121,6 +127,107 @@ function runAcceptance(): void {
     assert.equal(finalAudit.passes.find((p) => p.passId === 3)?.status, "QUARANTINED_CONFLICT");
     assert.equal(finalAudit.strides.length, 2);
     assert.equal(finalAudit.certifiedReleasedMassKg, cert1.calibratedMassKg + cert2.calibratedMassKg);
+
+    // ---- 双交付：标准 SBR2 转写流 + 恢复副件（2 万条可无损往返 v1 + 首/中/尾坏段） ----
+    const losslessRecords = buildManyLosslessV1Records(20_000);
+    const losslessArchive = encodeTelemetryArchive(losslessRecords);
+    const losslessScan = scanTelemetryBuffer(losslessArchive, { recover: true });
+    assert.equal(losslessScan.frames.length, 20_000);
+    const headGap = Buffer.from([0x00, 0xff, 0x53, 0x42, 0x58, 0xa5, 0x13, 0x37, 0x99]);
+    const midGapAt = losslessScan.frames[10_000]?.startOffset ?? 0;
+    const midGapFrame = Buffer.from(losslessScan.frames[10_000]?.rawBytes ?? Buffer.alloc(0));
+    midGapFrame[midGapFrame.length - 1] = ((midGapFrame[midGapFrame.length - 1] ?? 0) ^ 0xff) & 0xff;
+    const tailGap = Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x42, 0x7e]);
+    const realWorldCartridge = Buffer.concat([
+      headGap,
+      losslessArchive.subarray(0, midGapAt),
+      midGapFrame,
+      losslessArchive.subarray(midGapAt),
+      tailGap,
+    ]);
+
+    const handoverDir = path.join(workDir, "handover");
+    fs.mkdirSync(handoverDir, { recursive: true });
+    const originalPath = path.join(handoverDir, "cart-20k.sbx");
+    fs.writeFileSync(originalPath, realWorldCartridge);
+    assert.equal(
+      runCli(["handover", "--input", originalPath, "--out", handoverDir, "--cartridge", "cart-20k", "--release", "rel-2026-12"]),
+      0,
+    );
+    const sbr2Path = path.join(handoverDir, "cart-20k.sbr2");
+    const sidecarPath = path.join(handoverDir, "cart-20k.sbrx");
+    const sbr2Stream = fs.readFileSync(sbr2Path);
+    const sidecarBytes = fs.readFileSync(sidecarPath);
+
+    const handoverStore = CartridgeJournalStore.openOrRecover(path.join(workDir, "handover-store"));
+    const builtSidecar = buildRestorationSidecar(
+      realWorldCartridge,
+      new CapsuleTranscoder().transcodeArchive(realWorldCartridge, { targetRevision: 2 }),
+      { cartridgeId: "cart-20k", releaseId: "rel-2026-12" },
+    );
+    assert.equal(builtSidecar.sidecarBytes.equals(sidecarBytes), true);
+    handoverStore.ingestHandoverBundle({
+      cartridgeId: "cart-20k", releaseId: "rel-2026-12", sbr2Stream, sidecarBytes, manifest: builtSidecar.manifest,
+    });
+
+    // 体积约束：转写流 + 还原附加数据 <= 标准 SBR2 转写流的 115%。
+    const combinedRatio = (sbr2Stream.length + sidecarBytes.length) / sbr2Stream.length;
+    assert.equal(combinedRatio <= 1.15, true);
+
+    // 缺原卷时，用仓内同批材料独立核对原卷字节摘要与可读帧。
+    const reopenedHandover = CartridgeJournalStore.openOrRecover(path.join(workDir, "handover-store"));
+    const withoutOriginal = reopenedHandover.verifyHandoverFromStore("cart-20k");
+    assert.equal(withoutOriginal.restored.status, "ORIGINAL_REVERIFIED");
+    assert.equal(withoutOriginal.restored.originalDigestVerified, true);
+    assert.equal(withoutOriginal.restored.originalReverifiedConclusion, true);
+    assert.equal(withoutOriginal.restored.readableFrameCount, 20_000);
+    assert.equal(withoutOriginal.restored.originalByteLength, realWorldCartridge.length);
+
+    // 原卷在场时逐字节对照一致。
+    const withOriginal = reopenedHandover.verifyHandoverFromStore("cart-20k", { originalBytes: realWorldCartridge });
+    assert.equal(withOriginal.restored.suppliedOriginalMatches, true);
+
+    // 重开转写归档：正常帧台账、封签、重复归属与原卷一致；缺损不变成新版有效记录。
+    assert.equal(withOriginal.restored.ledgerAlignment?.aligned, true);
+    assert.equal(withOriginal.restored.ledgerAlignment?.sealDigestsMatch, true);
+    assert.equal(withOriginal.restored.ledgerAlignment?.originalCorruptSpanCount, 3);
+    assert.equal(withOriginal.restored.ledgerAlignment?.transcodedCorruptSpanCount, 0);
+
+    const restoredWhole = restoreOriginalArchive({ sidecarBytes, targetStream: sbr2Stream, expectedReleaseId: "rel-2026-12" });
+    assert.equal(restoredWhole.restoredBytes?.equals(realWorldCartridge), true);
+
+    // 还原资料不齐：只对已收齐范围出具证据，未收齐范围不计入已复验。
+    const partialBundle = buildRestorationSidecar(
+      realWorldCartridge,
+      new CapsuleTranscoder().transcodeArchive(realWorldCartridge, { targetRevision: 2 }),
+      {
+        cartridgeId: "cart-20k-partial", releaseId: "rel-2026-12",
+        unavailableRanges: [{ startOffset: 0, endOffset: headGap.length }],
+      },
+    );
+    const partialReport = verifyHandoverMaterials({
+      sidecarBytes: partialBundle.sidecarBytes, sbr2Stream, expectedReleaseId: "rel-2026-12",
+    });
+    assert.equal(partialReport.status, "PARTIAL_RESTORATION");
+    assert.equal(partialReport.originalReverifiedConclusion, false);
+    assert.equal(partialReport.originalDigestVerified, false);
+    assert.equal(partialReport.uncheckedRanges.some((r) => r.startOffset === 0 && r.endOffset === headGap.length), true);
+
+    // 只有转换流先到：允许新版阅读，但不出现原卷已复核结论。
+    assert.equal(runCli(["restore", "--sbr2", sbr2Path, "--sidecar", sidecarPath]), 0);
+
+    // 与本次发布不配套的还原资料：保留新归档并报告原件不可还原。
+    const foreignSidecar = buildRestorationSidecar(
+      realWorldCartridge,
+      new CapsuleTranscoder().transcodeArchive(realWorldCartridge, { targetRevision: 2 }),
+      { cartridgeId: "cart-20k", releaseId: "rel-other" },
+    );
+    const foreignRestore = restoreOriginalArchive({
+      sidecarBytes: foreignSidecar.sidecarBytes, targetStream: sbr2Stream, expectedReleaseId: "rel-2026-12",
+    });
+    assert.equal(foreignRestore.status, "INCOMPATIBLE_RESTORATION_MATERIAL");
+    assert.equal(foreignRestore.sbr2ArchiveRetained, true);
+    assert.equal(foreignRestore.originalRecoverable, false);
 
     const fuzzResult = runDeterministicFuzzCampaign({ seed: 20261211, iterations: 48 });
     assert.equal(fuzzResult.uncaughtExceptions, 0);
